@@ -1,0 +1,11 @@
+.xmake/
+build/
+dist/
+*.user
+*.suo
+*.VC.db
+*.pdb
+*.ilk
+*.obj
+*.log
+*.zip
