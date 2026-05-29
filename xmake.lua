@@ -3,7 +3,7 @@ set_xmakever("3.0.0")
 includes("lib/commonlibsse-ng")
 
 set_project("ClutterSettlerNG")
-set_version("1.0.0")
+set_version("1.0.1")
 set_license("MIT")
 set_arch("x64")
 set_languages("c++23")

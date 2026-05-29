@@ -41,6 +41,8 @@ MoveTolerance=8
 [AutoClean]
 Enabled=1
 DelayMs=1000
+RetryMs=500
+MaxRetries=6
 CooldownMs=1500
 MoveTolerance=25
 
@@ -78,3 +80,12 @@ Initial release:
 - Manual hotkey clean pass.
 - Sweep-style protected-reference filters.
 - Debug moved-ref logging for save comparison.
+
+## Version 1.0.1
+
+Hardening release:
+
+- Replaced detached per-load delay threads with one bounded auto-clean worker.
+- Auto-clean retries briefly if the game is still in a loading/menu state after the delay.
+- Manual hotkey triggers once per press instead of repeating while held.
+- INI numeric values are parsed explicitly and clamped to sane ranges.

@@ -14,6 +14,8 @@ namespace
 	constexpr std::uint32_t kDefaultMoveTolerance = 8;
 	constexpr std::uint32_t kDefaultAutoMoveTolerance = 25;
 	constexpr std::uint32_t kDefaultAutoCleanDelayMs = 1000;
+	constexpr std::uint32_t kDefaultAutoCleanRetryMs = 500;
+	constexpr std::uint32_t kDefaultAutoCleanMaxRetries = 6;
 	constexpr std::uint32_t kDefaultAutoCleanCooldownMs = 1500;
 
 	std::uint32_t g_hotkey = kDefaultHotkey;
@@ -24,13 +26,29 @@ namespace
 	float g_autoMoveToleranceSquared = static_cast<float>(kDefaultAutoMoveTolerance * kDefaultAutoMoveTolerance);
 	bool g_leftShiftPressed = false;
 	bool g_rightShiftPressed = false;
+	bool g_hotkeyPressed = false;
 	bool g_autoCleanEnabled = true;
 	bool g_verboseMovedRefs = false;
 	std::uint32_t g_autoCleanDelayMs = kDefaultAutoCleanDelayMs;
+	std::uint32_t g_autoCleanRetryMs = kDefaultAutoCleanRetryMs;
+	std::uint32_t g_autoCleanMaxRetries = kDefaultAutoCleanMaxRetries;
 	std::uint32_t g_autoCleanCooldownMs = kDefaultAutoCleanCooldownMs;
 	RE::FormID g_lastAutoCleanCell = 0;
 	std::chrono::steady_clock::time_point g_lastAutoCleanTime{};
 	std::mutex g_cleanMutex;
+
+	struct PendingAutoClean
+	{
+		bool active = false;
+		RE::FormID cellID = 0;
+		std::uint32_t attempt = 0;
+		std::chrono::steady_clock::time_point due{};
+	};
+
+	PendingAutoClean g_pendingAutoClean;
+	std::mutex g_autoCleanMutex;
+	std::condition_variable g_autoCleanCv;
+	std::jthread g_autoCleanWorker;
 
 	bool IsLooseClutterType(RE::FormType a_type)
 	{
@@ -289,8 +307,66 @@ namespace
 	}
 
 	bool IsGameplayInputAllowed();
+	void CleanLoadedPlayerInterior(RE::FormID a_cellID, std::uint32_t a_attempt);
 
-	void CleanLoadedPlayerInterior(RE::FormID a_cellID)
+	void ScheduleAutoClean(RE::FormID a_cellID, std::uint32_t a_delayMs, std::uint32_t a_attempt)
+	{
+		if (!g_autoCleanEnabled) {
+			return;
+		}
+
+		{
+			std::scoped_lock lock(g_autoCleanMutex);
+			g_pendingAutoClean.active = true;
+			g_pendingAutoClean.cellID = a_cellID;
+			g_pendingAutoClean.attempt = a_attempt;
+			g_pendingAutoClean.due = std::chrono::steady_clock::now() + std::chrono::milliseconds(a_delayMs);
+		}
+
+		g_autoCleanCv.notify_one();
+	}
+
+	void AutoCleanWorker(std::stop_token a_stopToken)
+	{
+		std::unique_lock lock(g_autoCleanMutex);
+		while (!a_stopToken.stop_requested()) {
+			if (!g_pendingAutoClean.active) {
+				g_autoCleanCv.wait_for(lock, std::chrono::milliseconds(250));
+				continue;
+			}
+
+			const auto now = std::chrono::steady_clock::now();
+			if (now < g_pendingAutoClean.due) {
+				const auto remaining = g_pendingAutoClean.due - now;
+				const auto waitTime = remaining < std::chrono::milliseconds(250) ? remaining : std::chrono::milliseconds(250);
+				g_autoCleanCv.wait_for(lock, waitTime);
+				continue;
+			}
+
+			const auto cellID = g_pendingAutoClean.cellID;
+			const auto attempt = g_pendingAutoClean.attempt;
+			g_pendingAutoClean.active = false;
+
+			lock.unlock();
+			if (const auto task = SKSE::GetTaskInterface()) {
+				task->AddTask([cellID, attempt]() {
+					CleanLoadedPlayerInterior(cellID, attempt);
+				});
+			}
+			lock.lock();
+		}
+	}
+
+	void StartAutoCleanWorker()
+	{
+		if (g_autoCleanWorker.joinable()) {
+			return;
+		}
+
+		g_autoCleanWorker = std::jthread(AutoCleanWorker);
+	}
+
+	void CleanLoadedPlayerInterior(RE::FormID a_cellID, std::uint32_t a_attempt)
 	{
 		if (!g_autoCleanEnabled) {
 			return;
@@ -308,7 +384,12 @@ namespace
 		}
 
 		if (!IsGameplayInputAllowed()) {
-			logger::debug("AutoLoad skipped cell {:08X}: gameplay input is not allowed yet", a_cellID);
+			if (a_attempt < g_autoCleanMaxRetries) {
+				logger::debug("AutoLoad retry scheduled for cell {:08X}: gameplay input is not allowed yet", a_cellID);
+				ScheduleAutoClean(a_cellID, g_autoCleanRetryMs, a_attempt + 1);
+			} else {
+				logger::debug("AutoLoad gave up for cell {:08X}: gameplay input stayed unavailable", a_cellID);
+			}
 			return;
 		}
 
@@ -325,15 +406,41 @@ namespace
 		SweepStyleReset(player, CleanApproach::kDirectRefresh, true, g_autoMoveToleranceSquared, "AutoLoad");
 	}
 
-	std::uint32_t LoadIniValue(const wchar_t* a_section, const wchar_t* a_key, std::uint32_t a_default)
+	std::uint32_t LoadIniValue(
+		const wchar_t* a_section,
+		const wchar_t* a_key,
+		std::uint32_t a_default,
+		std::uint32_t a_min,
+		std::uint32_t a_max)
 	{
-		const auto value = GetPrivateProfileIntW(
+		wchar_t buffer[32]{};
+		const auto length = GetPrivateProfileStringW(
 			a_section,
 			a_key,
-			a_default,
+			L"",
+			buffer,
+			static_cast<DWORD>(std::size(buffer)),
 			L".\\Data\\SKSE\\Plugins\\ClutterSettlerNG.ini");
 
-		return value == 0 ? a_default : value;
+		if (length == 0 || buffer[0] == L'-') {
+			return a_default;
+		}
+
+		wchar_t* end = nullptr;
+		errno = 0;
+		const auto parsed = std::wcstoul(buffer, std::addressof(end), 10);
+		if (end == buffer || errno == ERANGE) {
+			return a_default;
+		}
+
+		while (*end == L' ' || *end == L'\t') {
+			++end;
+		}
+		if (*end != L'\0') {
+			return a_default;
+		}
+
+		return std::clamp(static_cast<std::uint32_t>(parsed), a_min, a_max);
 	}
 
 	bool LoadIniBool(const wchar_t* a_section, const wchar_t* a_key, bool a_default)
@@ -412,6 +519,8 @@ namespace
 							g_leftShiftPressed = false;
 						} else if (key == g_rightShift) {
 							g_rightShiftPressed = false;
+						} else if (key == g_hotkey) {
+							g_hotkeyPressed = false;
 						}
 					}
 					continue;
@@ -429,6 +538,10 @@ namespace
 
 				CleanApproach approach;
 				if (TryGetApproachForKey(key, approach) && IsShiftPressed() && IsGameplayInputAllowed()) {
+					if (g_hotkeyPressed) {
+						continue;
+					}
+					g_hotkeyPressed = true;
 					if (const auto task = SKSE::GetTaskInterface()) {
 						task->AddTask([approach]() {
 							CleanCurrentCell(approach);
@@ -457,15 +570,7 @@ namespace
 			if (a_event && a_event->cell) {
 				if (g_autoCleanEnabled) {
 					const auto cellID = a_event->cell->GetFormID();
-					const auto delayMs = g_autoCleanDelayMs;
-					std::thread([cellID, delayMs]() {
-						std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
-						if (const auto task = SKSE::GetTaskInterface()) {
-							task->AddTask([cellID]() {
-								CleanLoadedPlayerInterior(cellID);
-							});
-						}
-					}).detach();
+					ScheduleAutoClean(cellID, g_autoCleanDelayMs, 0);
 				}
 			}
 
@@ -479,18 +584,21 @@ namespace
 			return;
 		}
 
-		g_hotkey = LoadIniValue(L"Hotkey", L"KeyDXScanCode", kDefaultHotkey);
-		g_leftShift = LoadIniValue(L"Hotkey", L"LeftShiftDXScanCode", kDefaultLeftShift);
-		g_rightShift = LoadIniValue(L"Hotkey", L"RightShiftDXScanCode", kDefaultRightShift);
-		g_cleanRadius = static_cast<float>(LoadIniValue(L"Clean", L"Radius", kDefaultCleanRadius));
-		const auto moveTolerance = LoadIniValue(L"Clean", L"MoveTolerance", kDefaultMoveTolerance);
+		g_hotkey = LoadIniValue(L"Hotkey", L"KeyDXScanCode", kDefaultHotkey, 1, 255);
+		g_leftShift = LoadIniValue(L"Hotkey", L"LeftShiftDXScanCode", kDefaultLeftShift, 1, 255);
+		g_rightShift = LoadIniValue(L"Hotkey", L"RightShiftDXScanCode", kDefaultRightShift, 1, 255);
+		g_cleanRadius = static_cast<float>(LoadIniValue(L"Clean", L"Radius", kDefaultCleanRadius, 100, 50000));
+		const auto moveTolerance = LoadIniValue(L"Clean", L"MoveTolerance", kDefaultMoveTolerance, 0, 10000);
 		g_moveToleranceSquared = static_cast<float>(moveTolerance) * static_cast<float>(moveTolerance);
 		g_autoCleanEnabled = LoadIniBool(L"AutoClean", L"Enabled", true);
-		g_autoCleanDelayMs = LoadIniValue(L"AutoClean", L"DelayMs", kDefaultAutoCleanDelayMs);
-		g_autoCleanCooldownMs = LoadIniValue(L"AutoClean", L"CooldownMs", kDefaultAutoCleanCooldownMs);
-		const auto autoMoveTolerance = LoadIniValue(L"AutoClean", L"MoveTolerance", kDefaultAutoMoveTolerance);
+		g_autoCleanDelayMs = LoadIniValue(L"AutoClean", L"DelayMs", kDefaultAutoCleanDelayMs, 0, 10000);
+		g_autoCleanRetryMs = LoadIniValue(L"AutoClean", L"RetryMs", kDefaultAutoCleanRetryMs, 100, 5000);
+		g_autoCleanMaxRetries = LoadIniValue(L"AutoClean", L"MaxRetries", kDefaultAutoCleanMaxRetries, 0, 50);
+		g_autoCleanCooldownMs = LoadIniValue(L"AutoClean", L"CooldownMs", kDefaultAutoCleanCooldownMs, 0, 60000);
+		const auto autoMoveTolerance = LoadIniValue(L"AutoClean", L"MoveTolerance", kDefaultAutoMoveTolerance, 0, 10000);
 		g_autoMoveToleranceSquared = static_cast<float>(autoMoveTolerance) * static_cast<float>(autoMoveTolerance);
 		g_verboseMovedRefs = LoadIniBool(L"Debug", L"VerboseMovedRefs", false);
+		StartAutoCleanWorker();
 
 		if (const auto inputManager = RE::BSInputDeviceManager::GetSingleton()) {
 			inputManager->AddEventSink(InputSink::GetSingleton());
@@ -508,9 +616,11 @@ namespace
 		if (const auto eventSource = RE::ScriptEventSourceHolder::GetSingleton()) {
 			eventSource->AddEventSink<RE::TESCellFullyLoadedEvent>(CellFullyLoadedSink::GetSingleton());
 			logger::info(
-				"Registered interior load clean sink using DirectRefresh, enabled={}, delayMs={}, cooldownMs={}, autoMoveTolerance={}, verboseMovedRefs={}",
+				"Registered interior load clean sink using DirectRefresh, enabled={}, delayMs={}, retryMs={}, maxRetries={}, cooldownMs={}, autoMoveTolerance={}, verboseMovedRefs={}",
 				g_autoCleanEnabled,
 				g_autoCleanDelayMs,
+				g_autoCleanRetryMs,
+				g_autoCleanMaxRetries,
 				g_autoCleanCooldownMs,
 				autoMoveTolerance,
 				g_verboseMovedRefs);
